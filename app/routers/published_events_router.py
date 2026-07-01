@@ -1,7 +1,9 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.orm import Session, joinedload
 from app.database import get_db
 from app.core.dependencies import get_admin
+from app.core.tenant import get_company_id
+from typing import Optional
 from app.models.models import EventSeat, PublishedEvent, TicketSeatStatus, VenueTable
 from app.schemas.palace_schemas import (
     PublishedEventCreate,
@@ -25,11 +27,13 @@ def get_event_or_404(db: Session, event_id: int) -> PublishedEvent:
     return event
 
 
-def sync_event_seats(db: Session, event: PublishedEvent):
+def sync_event_seats(db: Session, event: PublishedEvent, table_ids: Optional[list[int]] = None):
     if event.seats:
         return
-
-    tables = db.query(VenueTable).order_by(VenueTable.number.asc()).all()
+    if table_ids:
+        tables = db.query(VenueTable).filter(VenueTable.id.in_(table_ids)).order_by(VenueTable.number.asc()).all()
+    else:
+        tables = db.query(VenueTable).filter(VenueTable.company_id == event.company_id).order_by(VenueTable.number.asc()).all()
     for table in tables:
         seat = EventSeat(
             event_id=event.id,
@@ -47,10 +51,12 @@ def sync_event_seats(db: Session, event: PublishedEvent):
 
 @router.get("", response_model=list[PublishedEventResponse])
 @router.get("/", response_model=list[PublishedEventResponse])
-def list_events(db: Session = Depends(get_db)):
+def list_events(request: Request, db: Session = Depends(get_db)):
+    company_id = get_company_id(request, db)
     return (
         db.query(PublishedEvent)
         .options(joinedload(PublishedEvent.seats))
+        .filter(PublishedEvent.company_id == company_id)
         .order_by(PublishedEvent.date.desc())
         .all()
     )
@@ -60,13 +66,19 @@ def list_events(db: Session = Depends(get_db)):
 @router.post("/", response_model=PublishedEventResponse, status_code=201)
 def create_event(
     payload: PublishedEventCreate,
+    request: Request,
     db: Session = Depends(get_db),
     _admin=Depends(get_admin),
 ):
-    event = PublishedEvent(**payload.model_dump())
+    company_id = get_company_id(request, db)
+    table_ids = payload.table_ids
+    event_data = payload.model_dump(exclude={'table_ids'})
+    event = PublishedEvent(**event_data, company_id=company_id)
     db.add(event)
     db.commit()
     db.refresh(event)
+    sync_event_seats(db, event, table_ids)
+    db.commit()
     return get_event_or_404(db, event.id)
 
 
@@ -106,9 +118,36 @@ def list_event_seats(event_id: int, db: Session = Depends(get_db)):
     event = get_event_or_404(db, event_id)
     return event.seats
 
+
 @router.delete("/{event_id}")
 def delete_event(event_id: int, db: Session = Depends(get_db), _admin=Depends(get_admin)):
     event = get_event_or_404(db, event_id)
     db.delete(event)
     db.commit()
     return {"message": "Evento eliminado com sucesso"}
+
+@router.get("/{event_id}", response_model=PublishedEventResponse)
+def get_event(event_id: int, db: Session = Depends(get_db)):
+    return get_event_or_404(db, event_id)
+
+
+@router.patch("/{event_id}/seats/{seat_id}")
+def update_event_seat(
+    event_id: int,
+    seat_id: int,
+    payload: dict,
+    db: Session = Depends(get_db),
+    _admin=Depends(get_admin),
+):
+    seat = db.query(EventSeat).filter(
+        EventSeat.id == seat_id,
+        EventSeat.event_id == event_id,
+    ).first()
+    if not seat:
+        raise HTTPException(status_code=404, detail="Seat nao encontrada")
+    if 'x' in payload:
+        seat.x = payload['x']
+    if 'y' in payload:
+        seat.y = payload['y']
+    db.commit()
+    return {"id": seat.id, "x": seat.x, "y": seat.y}
